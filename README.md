@@ -18,6 +18,20 @@ URL-mapped detail pages.
 
 ## Versions
 
+- **2.1.0** — Production hardening. No breaking config changes; safer defaults under load.
+  - 301 redirects are now method-gated to GET/HEAD; non-idempotent methods (POST/PUT/
+    DELETE/PATCH) fall through so request bodies aren't dropped by the browser's 301→GET
+    conversion.
+  - Adds a bounded in-memory negative cache (10k entries × 5-minute TTL) so crawler/bot
+    traffic on bogus paths short-circuits before the identifier / vanity-url / url-map
+    lookups.
+  - Replaces redundant URL-map pattern scans with a single
+    `CMSUrlUtil.resolvePageAssetSubtype` call, removing per-request work that previously
+    ran even when `TRAILING_SLASH_INCLUDE_URL_MAPS` was off.
+  - Drops `Cache-Control: no-cache` from the 301 response so browsers and CDNs can cache
+    the canonical redirect (the SEO/perf reason for canonicalizing in the first place).
+  - Lookup failures are now logged at WARN (throttled) + DEBUG instead of being silently
+    swallowed.
 - **2.0.0** — Source code restructured into a standard Maven project layout. Functionally
   identical to 0.3.1; version bumped to reflect the new release line.
 - **0.3.1** — Fix for URL-mapped page detection: replaces overly-aggressive
@@ -43,9 +57,11 @@ requests whose URI ends in `/` (and is not the site root or a dotCMS internal pa
    URL-mapped detail page), applies the configured mode:
    - **rewrite** — sets the request URI override; dotCMS resolves the page normally and
      the browser URL stays as the visitor typed it.
-   - **redirect** — issues a 301 (or configured status) to the slashless URL, preserving
-     any query string. The interceptor chain is short-circuited so dotCMS's Language
-     filter cannot append `?language_id=N` to the Location header.
+   - **redirect** — for GET/HEAD requests, sets the response status (301 by default) and
+     the `Location` header (slashless URL plus any original query string), then returns
+     `SKIP_NO_CHAIN` to stop the dotCMS interceptor loop. Body length is set to zero so
+     no downstream filter writes content. Non-GET/HEAD requests fall through to dotCMS's
+     native trailing-slash handling so request bodies are preserved.
 
 ## Configuration
 
@@ -76,10 +92,17 @@ what URLs visitors see. Search engines may still index both `/about-us/` and `/a
 as separate URLs, so this mode does not solve duplicate-URL SEO issues on its own — you'd
 need a `<link rel="canonical">` tag on the page to do that.
 
+> **Analytics caveat for `rewrite` mode.** Page-visit tracking inside `CMSFilter`
+> reads the original request URI directly (not the override), so dotCMS analytics will
+> record `/about-us` and `/about-us/` as two distinct page views even though they
+> resolve to the same content. If consolidated analytics matter to you, prefer `redirect`
+> mode.
+
 **When to choose `redirect`:** you want a visible canonical URL, you want search engines
-to consolidate ranking signals on the slashless form, or your pages have relative asset
+to consolidate ranking signals on the slashless form, your pages have relative asset
 references (e.g., `<img src="hero.jpg">` resolving against `/page/` vs `/page` produces
-different absolute URLs) that break under transparent rewriting.
+different absolute URLs) that break under transparent rewriting, or you want page-visit
+analytics to count `/page` and `/page/` as the same page (see analytics caveat above).
 
 ### `TRAILING_SLASH_INCLUDE_URL_MAPS`
 
@@ -144,6 +167,26 @@ The interceptor is a no-op for:
 - Requests where URL-map matching would apply but `TRAILING_SLASH_INCLUDE_URL_MAPS` is
   off (default).
 
+## Production notes
+
+- **Negative cache.** The interceptor keeps a bounded in-memory map of `(host, language,
+  slashlessUri)` tuples it has already determined are not canonical pages. Crawler/bot
+  traffic on bogus paths short-circuits on the second hit, never touching the identifier
+  or vanity-URL caches. Tuning is hardcoded at 10k entries × 5-minute TTL — long enough
+  to absorb sustained scraping, short enough that newly-published pages start being
+  canonicalized within five minutes of going live.
+- **`STRIP_TRAILING_SLASH_FROM_PAGES` interplay.** dotCMS core normalizes trailing
+  slashes inside its page-asset lookup when the `STRIP_TRAILING_SLASH_FROM_PAGES`
+  Config property is enabled (default `true`). That means non-GET requests to slashed
+  URLs (which this plugin deliberately does not redirect) still resolve correctly via
+  dotCMS's native handling. If you have disabled `STRIP_TRAILING_SLASH_FROM_PAGES`, be
+  aware that POST/PUT/DELETE/PATCH requests to slashed URLs will not be rewritten or
+  redirected by this plugin and will be served by dotCMS as-is.
+- **Logging.** Lookup failures (identifier API, vanity-URL API, language resolution)
+  are logged at WARN with throttling (one warn per minute per failure site) and at
+  DEBUG with full stack trace. To get the full stack on every failure, enable DEBUG
+  for `com.dotcms.trailingslashes.TrailingSlashInterceptor`.
+
 ## Building
 
 Requires Java 11+ and Maven.
@@ -152,7 +195,7 @@ Requires Java 11+ and Maven.
 mvn clean package
 ```
 
-The plugin bundle JAR is written to `target/plugin-rewrite-trailing-slashes-2.0.0.jar`.
+The plugin bundle JAR is written to `target/plugin-rewrite-trailing-slashes-2.1.0.jar`.
 
 ## Installation
 
