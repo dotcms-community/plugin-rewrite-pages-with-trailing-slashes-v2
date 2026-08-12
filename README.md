@@ -18,6 +18,20 @@ URL-mapped detail pages.
 
 ## Versions
 
+- **2.3.0** — Adds optional per-site targeting via `TRAILING_SLASH_INCLUDE_SITES` (default: empty
+  = all sites). When set to a comma-separated list of site hostnames, the plugin only canonicalizes
+  requests on those sites and is a no-op on every other site served by the instance. The check runs
+  against the request's already-resolved Host, so it adds no extra lookup, and the parsed allowlist
+  is cached and rebuilt only when the property changes — no per-request CSV parsing. No breaking
+  config changes: with the flag unset, behavior is identical to 2.2.0 (acts on all sites). Matching
+  is case-insensitive and keyed on the canonical hostname, so one entry covers all of a site's
+  aliases.
+- **2.2.0** — Adds optional folder index-page canonicalization via
+  `TRAILING_SLASH_INCLUDE_INDEX_PAGES` (default `false`). When enabled, folder URLs backed
+  by an index page (e.g. `/experts/jane/`) are canonicalized to the slashless folder path,
+  which dotCMS serves from the same index page. No breaking config changes: with the flag
+  unset, folders keep their trailing slash exactly as in 2.1.0. Integrates with the negative
+  cache (folders left alone are still cached) and the GET/HEAD redirect gate.
 - **2.1.0** — Production hardening. No breaking config changes; safer defaults under load.
   - 301 redirects are now method-gated to GET/HEAD; non-idempotent methods (POST/PUT/
     DELETE/PATCH) fall through so request bodies aren't dropped by the browser's 301→GET
@@ -50,11 +64,13 @@ only).
 The plugin registers a `WebInterceptor` that runs first in the dotCMS filter chain. For
 requests whose URI ends in `/` (and is not the site root or a dotCMS internal path), it:
 
-1. Skips the request if the URI resolves to a folder, file asset, or vanity URL (these
-   are resource types where a trailing slash is the legitimate canonical form).
+1. Skips the request if the URI resolves to a file asset or vanity URL (these are resource
+   types where a trailing slash is the legitimate canonical form). Folders are also skipped
+   *unless* `TRAILING_SLASH_INCLUDE_INDEX_PAGES` is enabled and the folder is backed by an
+   index page — see that property below.
 2. Looks up the path *without* the trailing slash.
 3. If the slashless path resolves to a page (regular HTMLPAGE, or — when opted in — a
-   URL-mapped detail page), applies the configured mode:
+   URL-mapped detail page or a folder index page), applies the configured mode:
    - **rewrite** — sets the request URI override; dotCMS resolves the page normally and
      the browser URL stays as the visitor typed it.
    - **redirect** — for GET/HEAD requests, sets the response status (301 by default) and
@@ -65,7 +81,7 @@ requests whose URI ends in `/` (and is not the site root or a dotCMS internal pa
 
 ## Configuration
 
-The plugin reads three configuration properties at request time. None are required —
+The plugin reads five configuration properties at request time. None are required —
 defaults reproduce v0.2 behavior. Properties can be set via:
 
 - The dotCMS Cloud **Config Overrides** UI (System → Configuration → Config Overrides),
@@ -120,6 +136,33 @@ meaningful, or you only need to canonicalize regular pages.
 to the same URL-mapped contentlet (this is built-in dotCMS behavior — its URL Map matching
 is trailing-slash-insensitive), and you want one canonical form.
 
+### `TRAILING_SLASH_INCLUDE_INDEX_PAGES`
+
+Controls whether the plugin canonicalizes **folder URLs that are backed by an index page**.
+
+| Value | Behavior |
+|---|---|
+| `false` *(default)* | Folders are left alone — the trailing slash is treated as the canonical form for a folder. This matches v2.1.0 and earlier behavior. |
+| `true` | When a slashed URL resolves to a folder *and* that folder contains an index page (a page asset at `<folder>/index`, or whatever your `CMS_INDEX_PAGE` is set to), the plugin canonicalizes it to the slashless folder path. For example `/expert-insights/jane-doe/` is canonicalized to `/expert-insights/jane-doe`, which dotCMS serves from the same index page. Folders *without* an index page (e.g. asset-listing folders) are still left untouched — there is no canonical page to redirect them to. |
+
+**Why this is a separate flag from `INCLUDE_URL_MAPS`:** the two cover different resource
+types with different risk profiles. URL-mapped detail pages are trailing-slash-insensitive
+in dotCMS by design, so canonicalizing them is low-risk. A folder's trailing slash is
+normally its *legitimate* canonical form, so stripping it is a more opinionated change that
+many sites do not want. Keeping the flags separate lets you enable one without the other.
+
+**No redirect-loop risk.** The plugin only acts on URIs that end in `/`. It canonicalizes
+`/folder/` to `/folder` (no trailing slash), so the follow-up request to `/folder` is a
+no-op for the plugin and is served by dotCMS from the folder's index page. This was verified
+against live content: both `/folder` and `/folder/` return `200`, and the slashless form
+does not bounce back to add the slash.
+
+> **Section roots.** Top-level section folders (e.g. `/home-loans/`, `/car-loans/`) are
+> also folder index pages, so enabling this flag canonicalizes them too (`/home-loans/` →
+> `/home-loans`). If you need to *preserve* the trailing slash on specific section roots
+> while canonicalizing deeper index pages, that requires a path-exclusion list, which this
+> version does not yet implement — open a follow-up if you need it.
+
 ### `TRAILING_SLASH_REDIRECT_STATUS`
 
 | Value | Behavior |
@@ -131,6 +174,33 @@ is trailing-slash-insensitive), and you want one canonical form.
 This setting only applies when `TRAILING_SLASH_MODE=redirect`. It is ignored in rewrite
 mode (no HTTP redirect is sent).
 
+### `TRAILING_SLASH_INCLUDE_SITES`
+
+Controls *which sites* the plugin acts on. The plugin runs at the instance level, so by default it
+canonicalizes trailing-slash URLs on **every** site the instance serves. In a multi-site instance
+where only some sites want this behavior, use this property to scope it.
+
+| Value | Behavior |
+|---|---|
+| *empty / unset* *(default)* | The plugin acts on **all sites** served by the instance. This matches 2.2.0 and earlier behavior. |
+| Comma-separated hostnames | The plugin acts **only** on the listed sites (e.g. `www.magicpak.com,www.example.com`). Every other site is left completely untouched — no rewrite, no redirect. |
+
+Matching is **case-insensitive** and keyed on the site's **canonical hostname**, which dotCMS
+resolves from whatever alias the visitor requested. That means a single entry (`www.magicpak.com`)
+covers all of that site's aliases — you list the site once, not every alias.
+
+**Performance:** the site check runs against the Host that dotCMS has already resolved for the
+request, so it adds no extra API or database lookup. The allowlist is parsed once and cached,
+rebuilt only when the property value changes, so there is no per-request CSV parsing. When the
+property is unset the check short-circuits immediately, so sites that don't use the feature pay
+nothing.
+
+**When to leave this unset:** the instance serves a single site, or you want the behavior on every
+site.
+
+**When to set it:** you have multiple sites on one instance and only some of them should have their
+trailing-slash URLs canonicalized.
+
 ### Configuration combinations and their effects
 
 | `MODE` | `INCLUDE_URL_MAPS` | What happens to `/about-us/` (HTML page) | What happens to `/blog/post-name/` (URL-mapped) |
@@ -140,6 +210,16 @@ mode (no HTTP redirect is sent).
 | `redirect` | `false` | 301 → `/about-us` | Untouched; dotCMS resolves it via URL Map |
 | `redirect` | `true` | 301 → `/about-us` | 301 → `/blog/post-name` |
 
+### What happens to a folder index page (`/experts/jane/`)
+
+`INCLUDE_INDEX_PAGES` is independent of `INCLUDE_URL_MAPS`:
+
+| `MODE` | `INCLUDE_INDEX_PAGES` | What happens to `/experts/jane/` (folder with index page) |
+|---|---|---|
+| `rewrite` or `redirect` | `false` (default) | Untouched; folder keeps its trailing slash |
+| `rewrite` | `true` | Internally rewritten; URL stays `/experts/jane/`; serves `/experts/jane` content |
+| `redirect` | `true` | 301 → `/experts/jane` |
+
 ### Setting properties — example
 
 In the Config Overrides UI, add:
@@ -147,22 +227,34 @@ In the Config Overrides UI, add:
 ```
 DOT_TRAILING_SLASH_MODE=redirect
 DOT_TRAILING_SLASH_INCLUDE_URL_MAPS=true
+DOT_TRAILING_SLASH_INCLUDE_INDEX_PAGES=true
 ```
 
-To roll back to v0.2 behavior at any time, delete both keys (or set
-`DOT_TRAILING_SLASH_MODE=rewrite` and `DOT_TRAILING_SLASH_INCLUDE_URL_MAPS=false`).
-The plugin remains active but will only do silent rewrites on path-based pages, exactly
-as v0.2 did.
+To scope the plugin to specific sites, add (comma-separated, no spaces required around commas):
+
+```
+DOT_TRAILING_SLASH_INCLUDE_SITES=www.magicpak.com,www.example.com
+```
+
+To roll back to v0.2 behavior at any time, delete the keys (or set
+`DOT_TRAILING_SLASH_MODE=rewrite`, `DOT_TRAILING_SLASH_INCLUDE_URL_MAPS=false`, and
+`DOT_TRAILING_SLASH_INCLUDE_INDEX_PAGES=false`). The plugin remains active but will only do
+silent rewrites on path-based pages, exactly as v0.2 did.
 
 ## What It Leaves Alone
 
 The interceptor is a no-op for:
 
+- Any site not listed in `TRAILING_SLASH_INCLUDE_SITES`, when that property is set.
 - The site root (`/`).
 - dotCMS internal/admin paths (`/api/*`, `/dotAdmin/*`, `/c/*`, `/dwr/*`, `/dA/*`,
   `/contentAsset/*`, `/edit-mode-*`, etc. — uses the same exclusion list as the Vanity
   URL filter).
-- Folders, file assets, and vanity-URL targets that legitimately end in `/`.
+- File assets and vanity-URL targets that legitimately end in `/`.
+- Folders — *unless* `TRAILING_SLASH_INCLUDE_INDEX_PAGES` is enabled and the folder is
+  backed by an index page.
+- Folders that have no index page (e.g. asset-listing folders), even with
+  `TRAILING_SLASH_INCLUDE_INDEX_PAGES` enabled.
 - Paths where the slashless form does not resolve to a page.
 - Requests where URL-map matching would apply but `TRAILING_SLASH_INCLUDE_URL_MAPS` is
   off (default).
@@ -174,7 +266,9 @@ The interceptor is a no-op for:
   traffic on bogus paths short-circuits on the second hit, never touching the identifier
   or vanity-URL caches. Tuning is hardcoded at 10k entries × 5-minute TTL — long enough
   to absorb sustained scraping, short enough that newly-published pages start being
-  canonicalized within five minutes of going live.
+  canonicalized within five minutes of going live. A folder that is cached as "not
+  canonical" while `TRAILING_SLASH_INCLUDE_INDEX_PAGES` is off will keep short-circuiting
+  for up to the TTL after the flag is turned on, then self-heal.
 - **`STRIP_TRAILING_SLASH_FROM_PAGES` interplay.** dotCMS core normalizes trailing
   slashes inside its page-asset lookup when the `STRIP_TRAILING_SLASH_FROM_PAGES`
   Config property is enabled (default `true`). That means non-GET requests to slashed
@@ -195,7 +289,7 @@ Requires Java 11+ and Maven.
 mvn clean package
 ```
 
-The plugin bundle JAR is written to `target/plugin-rewrite-trailing-slashes-2.1.0.jar`.
+The plugin bundle JAR is written to `target/plugin-rewrite-trailing-slashes-2.3.0.jar`.
 
 ## Installation
 
@@ -215,6 +309,6 @@ from `dotCMS/felix/load`.
 
 ## Compatibility
 
-Built and tested against dotCMS core `26.02.11-01`. Requires Java 11+. Should work on
-newer dotCMS versions; if you build against a different version, update the
-`<dotcms-core>` dependency version in `pom.xml`.
+Built against dotCMS core `26.06.22-02`. Requires Java 11+. Should work on other dotCMS
+versions; if you build against a different version, update the `<dotcms-core>` dependency
+version in `pom.xml`.
